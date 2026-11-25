@@ -286,7 +286,13 @@ class ScoringModel:
             r = reference_point.get(obj.name, 0.0)
             z = self._objective_vars[obj.name]
             constr_name = f"paretochat_constr_ref_point_{obj.name}"
-            constr = self._math_model.Add(d >= w * (r - z), f"paretochat_constr_ref_point_{obj.name}")
+            # Weights are already signed so that "larger is better" when maximizing and "smaller is better" when
+            # minimizing. The distance to penalize is the shortfall w.r.t. the target in that direction.
+            if self._algorithm_info.optimization_direction == ObjectiveSense.MAXIMIZE:
+                shortfall = w * (r - z)
+            else:
+                shortfall = w * (z - r)
+            constr = self._math_model.Add(d >= shortfall, constr_name)
             self._ref_point_constraints[constr_name] = constr
         self._math_model.Minimize(d)
 
