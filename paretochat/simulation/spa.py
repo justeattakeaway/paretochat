@@ -228,44 +228,6 @@ class SPASolver(Algorithm):
         print(f"No feasible solution found: Solver status: {status}")
         return None
 
-    def _lexicographic_solve(self, objective_scalarization: ObjectiveScalarization):
-        """Solve the optimization problem using lexicographic scalarization."""
-        obj_to_priority = objective_scalarization.get_params_dict().get("priorities", {})
-        if not obj_to_priority:
-            raise ValueError(
-                "Lexicographic scalarization requires 'priorities' parameter mapping objective names to their priority levels."
-            )
-
-        priorities = set(obj_to_priority.values())
-        unspecified_objs = [obj.name for obj in self._problem_info.objectives if obj.name not in obj_to_priority]
-        if unspecified_objs:
-            priorities.add(max(priorities) + 1 if priorities else 0)
-        for obj_name in unspecified_objs:
-            print(
-                f"Warning: Objective '{obj_name}' does not have a specified priority in the lexicographic scalarization. It will be assigned the lowest priority."
-            )
-            obj_to_priority[obj_name] = max(priorities)
-
-        previous_solution = None
-        previous_objectives = None
-        for priority in sorted(priorities):
-            current_objectives = [
-                obj_name for obj_name, obj_priority in obj_to_priority.items() if obj_priority == priority
-            ]
-            self._scoring_model.update_model(
-                objective_scalarization,
-                current_level_objectives=current_objectives,
-                previous_level_objectives=previous_objectives,
-                previous_solution=previous_solution,
-            )
-            solution = self._solve()
-            if solution is None:
-                return None
-            previous_solution = solution
-            previous_objectives = current_objectives
-
-        return previous_solution
-
     @property
     def algorithm_info(self) -> AlgorithmInfo:
         """Return the algorithm info."""
@@ -284,7 +246,7 @@ class SPASolver(Algorithm):
     def run(self, objective_scalarization: ObjectiveScalarization) -> Solution | None:
         """Run the algorithm with the given objective scalarization."""
         if objective_scalarization.is_lexicographic():
-            return self._lexicographic_solve(objective_scalarization)
+            return self._scoring_model.solve_lexicographic(objective_scalarization, self._solve)
 
         self._scoring_model.update_model(objective_scalarization)
         return self._solve()

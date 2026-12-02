@@ -135,18 +135,27 @@ def test_reference_point_reuses_distance_variable():
 # The cut slack (LEX_CUT_TOLERANCE) lets an earlier level give up ~1e-6, hence the loose tolerance.
 def test_solve_lexicographic_respects_priority_order():
     solver, z, model = _make_model()
-    first_a = model.solve_lexicographic(_lex({"a": 1, "b": 2}), lambda: _solve(solver, z))
+    first_a = model.solve_lexicographic(_lex({"a": 2, "b": 1}), lambda: _solve(solver, z))
     assert first_a.objective_values["a"] == pytest.approx(0.0, abs=1e-4)
     assert first_a.objective_values["b"] == pytest.approx(10.0, abs=1e-4)
 
-    first_b = model.solve_lexicographic(_lex({"a": 2, "b": 1}), lambda: _solve(solver, z))
+    first_b = model.solve_lexicographic(_lex({"a": 1, "b": 2}), lambda: _solve(solver, z))
     assert first_b.objective_values["a"] == pytest.approx(10.0, abs=1e-4)
     assert first_b.objective_values["b"] == pytest.approx(0.0, abs=1e-4)
 
 
+def test_solve_lexicographic_higher_value_is_optimized_first_for_any_numbers():
+    solver, z, model = _make_model()
+    # Only the order of the values matters, not their size or sign.
+    result = model.solve_lexicographic(_lex({"a": -5, "b": 10}), lambda: _solve(solver, z))
+    assert result.objective_values["b"] == pytest.approx(0.0, abs=1e-4)
+    assert result.objective_values["a"] == pytest.approx(10.0, abs=1e-4)
+
+
 def test_solve_lexicographic_unspecified_objective_is_least_important():
     solver, z, model = _make_model()
-    result = model.solve_lexicographic(_lex({"b": 5}), lambda: _solve(solver, z))
+    # A negative priority is still more important than no priority at all.
+    result = model.solve_lexicographic(_lex({"b": -5}), lambda: _solve(solver, z))
     assert result.objective_values["b"] == pytest.approx(0.0, abs=1e-4)
     assert result.objective_values["a"] == pytest.approx(10.0, abs=1e-4)
 
@@ -159,7 +168,7 @@ def test_solve_lexicographic_requires_priorities():
 
 def test_solve_lexicographic_returns_none_when_a_level_is_infeasible():
     solver, z, model = _make_model()
-    assert model.solve_lexicographic(_lex({"a": 1, "b": 2}), lambda: None) is None
+    assert model.solve_lexicographic(_lex({"a": 2, "b": 1}), lambda: None) is None
 
 
 def test_lexicographic_cut_tolerates_floating_point_noise():
@@ -168,7 +177,7 @@ def test_lexicographic_cut_tolerates_floating_point_noise():
     solver.Add(z["a"] >= 3)
     previous = Solution(objective_values={"a": 3.0 - 1e-9, "b": 7.0})
     model.update_model(
-        _lex({"a": 1, "b": 2}),
+        _lex({"a": 2, "b": 1}),
         current_level_objectives=["b"],
         previous_level_objectives=["a"],
         previous_solution=previous,
@@ -191,7 +200,7 @@ def test_solve_applies_weighted_sum_and_reads_objective_values():
 
 def test_solve_dispatches_lexicographic_and_reference_point():
     solver, z, model = _make_model()
-    lex = model.solve(_lex({"b": 1, "a": 2}))
+    lex = model.solve(_lex({"b": 2, "a": 1}))
     assert lex.objective_values == pytest.approx({"a": 10.0, "b": 0.0}, abs=1e-4)
 
     ref = model.solve(
@@ -212,3 +221,10 @@ def test_solve_returns_none_when_infeasible():
         bounds=[ObjectiveBound(objective_name="a", max_value=1.0), ObjectiveBound(objective_name="b", max_value=1.0)],
     )
     assert model.solve(infeasible) is None
+
+
+def test_get_priority_levels_orders_by_decreasing_value():
+    scalarization = _lex({"a": 1, "b": 3, "c": 3, "ghost": 9})
+    # Highest value first, equal values share a level, unspecified last, unknown names ignored.
+    assert scalarization.get_priority_levels(["a", "b", "c", "d"]) == [["b", "c"], ["a"], ["d"]]
+    assert _lex({}).get_priority_levels(["a", "b"]) == [["a", "b"]]

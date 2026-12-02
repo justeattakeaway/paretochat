@@ -55,6 +55,12 @@ During your analysis, you should follow the following steps:
 3. Extract the implied scalarization by the user command, choosing only from the supported scalarization kinds.
 4. Return the scalarization in the form of ObjectiveScalarization.
 
+If the extracted scalarization is lexicographic, give each objective a PRIORITY parameter. Objectives are optimized in
+DECREASING order of the priority value: the objective with the HIGHEST priority value is the most important and is
+optimized first (e.g., cost = 3, delivery_time = 2, emissions = 1 means cost first, then delivery time, then
+emissions). Objectives with the same priority value form one level and are optimized together. Objectives without a
+priority are treated as the least important.
+
 If the extracted scalarization is weighted sum, you should extract a strictly positive weight for each objective in order
 not to generate dominated solutions.
 

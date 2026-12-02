@@ -78,7 +78,6 @@ class CourierOrderAssignment(Algorithm):
     def _update_criteria(self, objective_scalarization: ObjectiveScalarization) -> None:
         params = objective_scalarization.get_params_dict()
         weights = params.get("weights", {})
-        priorities = params.get("priorities", {})
 
         # bounds are ignored
 
@@ -98,16 +97,18 @@ class CourierOrderAssignment(Algorithm):
             if not isinstance(criteria, list):
                 raise ValueError("Instance file is missing minimizationObjective.criteria.")
 
+            # The solver and the agent share the convention that a higher number is a higher priority. Re-rank the
+            # levels to 1..n (n = most important) so criteria without a priority are strictly the least important.
+            criterion_names = [c.get("name") for c in criteria if isinstance(c, dict)]
+            levels = objective_scalarization.get_priority_levels(criterion_names)
+            solver_priority = {name: len(levels) - i for i, level in enumerate(levels) for name in level}
+
             for criterion in criteria:
                 if not isinstance(criterion, dict):
                     continue
 
                 criterion_name = criterion.get("name")
-                if criterion_name in priorities:
-                    # For AssignmentProblemSolver, a higher number indicates higher priority, being opposite to how Agent interprets it.
-                    criterion["priority"] = max(priorities.values()) - priorities[criterion_name] + 1
-                else:
-                    criterion["priority"] = 1
+                criterion["priority"] = solver_priority[criterion_name]
 
                 # have a default weight of 1 for criteria not specified in the scalarization parameters to avoid dominated points
                 criterion["weight"] = weights.get(criterion_name, 1)

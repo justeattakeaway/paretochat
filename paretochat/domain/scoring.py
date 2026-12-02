@@ -28,7 +28,14 @@ class ObjectiveParameter(BaseModel):
 
     objective_name: str = Field(description="The name of the objective.")
     kind: ObjectiveParameterKind = Field(description="The kind of the objective parameter.")
-    value: float = Field(description="The numeric value of the objective parameter.")
+    value: float = Field(
+        description=(
+            "The numeric value of the objective parameter. For PRIORITY, objectives are optimized in decreasing "
+            "order of this value: the objective with the highest value is the most important and is optimized "
+            "first, and objectives with equal values form one level. Objectives without a PRIORITY have the lowest "
+            "priority."
+        ),
+    )
 
 
 class ObjectiveBound(BaseModel):
@@ -68,6 +75,26 @@ class ObjectiveScalarization(BaseModel):
                 p.objective_name: p.value for p in self.parameters if p.kind == ObjectiveParameterKind.TARGET
             },
         }
+
+    def get_priority_levels(self, objective_names: list[str]) -> list[list[str]]:
+        """Group the objectives into priority levels, from the most to the least important.
+
+        Priorities are optimized in decreasing order of their values: the objectives with the highest PRIORITY value
+        form the first level. Objectives with the same value share a level. Objectives without a PRIORITY form the
+        last level. Priorities of names that are not in objective_names are ignored.
+        """
+        priorities = self.get_params_dict()["priorities"]
+        by_priority: dict[int, list[str]] = defaultdict(list)
+        unspecified = []
+        for name in objective_names:
+            if name in priorities:
+                by_priority[priorities[name]].append(name)
+            else:
+                unspecified.append(name)
+        levels = [by_priority[p] for p in sorted(by_priority, reverse=True)]
+        if unspecified:
+            levels.append(unspecified)
+        return levels
 
     def get_bounds_dict(self) -> dict[str, tuple[float | None, float | None]]:
         """Convert bounds list to dict format."""
@@ -117,32 +144,21 @@ class ScoringFunction:
 
     def _apply_lexicographic(self, objective_values: dict[str, float]) -> float:
         """Apply the lexicographic scalarization."""
-        priorities = self._scalarization.get_params_dict().get("priorities", {})
         weights = self._get_weights()
-        # Assign a default lower priority (higher value) to objectives without explicit priority
-        max_priority = max(priorities.values(), default=0)
-        objectives_prioritized = sorted(
-            objective_values.items(),
-            key=lambda x: priorities.get(x[0], max_priority + 1),
+        # Most important level first; objectives without a priority come last. The objectives of one level share
+        # the same multiplier, so their order does not matter.
+        levels = self._scalarization.get_priority_levels(list(objective_values))
+        return sum(
+            math.pow(10, -1 * i) * sum(weights[o] * objective_values[o] for o in level)
+            for i, level in enumerate(levels)
         )
-        lex_weights = [math.pow(10, -1 * i) for i in range(len(objectives_prioritized))]
-        return sum(lex_weights[i] * weights[o] * v for i, (o, v) in enumerate(objectives_prioritized))
 
     def _apply_vectorized_lexicographic(self, objective_values: dict[str, float]) -> List[float]:
         """Apply the lexicographic scalarization and return a vector of scores for each objective."""
-        priorities = self._scalarization.get_params_dict().get("priorities", {})
         weights = self._get_weights()
-        max_priority = max(priorities.values(), default=1)
-        unspecified_objectives = [o for o in objective_values if o not in priorities]
-        for o in unspecified_objectives:
-            priorities[o] = max_priority + 1
-        priority_to_objectives = defaultdict(list)
-        for o, p in priorities.items():
-            priority_to_objectives[p].append(o)
-        return [
-            sum(weights[o] * objective_values[o] for o in priority_to_objectives[p])
-            for p in sorted(priority_to_objectives)
-        ]
+        # One score per priority level, from the most to the least important.
+        levels = self._scalarization.get_priority_levels(list(objective_values))
+        return [sum(weights[o] * objective_values[o] for o in level) for level in levels]
 
     def _apply_reference_point(self, objective_values: dict[str, float]) -> float:
         """Apply the reference point scalarization."""
@@ -424,8 +440,8 @@ class ScoringModel:
     ) -> Optional[Solution]:
         """Solve a lexicographic scalarization level by level.
 
-        Priority levels are processed from the most important (lowest number) to the least important. Objectives
-        without a priority form the last level. After each level the achieved value is fixed as a cut for the
+        Priority levels are processed in decreasing order of their priority value (the highest value is the most
+        important and is solved first). Objectives without a priority form the last level. After each level the achieved value is fixed as a cut for the
         following levels.
 
         Args:
@@ -437,21 +453,15 @@ class ScoringModel:
             The solution of the last level, or None if any level was infeasible.
         """
         solve = solve if solve is not None else self._solve_once
-        priorities = dict(objective_scalarization.get_params_dict().get("priorities", {}))
-        if not priorities:
+        if not objective_scalarization.get_params_dict()["priorities"]:
             raise ValueError(
                 "Lexicographic scalarization requires 'priorities' parameter mapping objective names to their priority levels."
             )
-        unspecified = [obj.name for obj in self._problem_info.objectives if obj.name not in priorities]
-        if unspecified:
-            lowest = max(priorities.values()) + 1
-            for name in unspecified:
-                priorities[name] = lowest
+        levels = objective_scalarization.get_priority_levels([obj.name for obj in self._problem_info.objectives])
 
         previous_solution: Optional[Solution] = None
         previous_objectives: Optional[List[str]] = None
-        for level in sorted(set(priorities.values())):
-            current_objectives = [name for name, priority in priorities.items() if priority == level]
+        for current_objectives in levels:
             self.update_model(
                 objective_scalarization,
                 current_level_objectives=current_objectives,
