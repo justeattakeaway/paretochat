@@ -172,6 +172,10 @@ uv run python paretochat/api/cli/main.py courier-order-assignment \
   --jar-path /path/to/solver.jar
 ```
 
+## Connecting Your Own Problem and Solver
+
+To plug your own problem and solver into ParetoChat, see the [integration guide](docs/integration-guide.md). It covers the three integration patterns (discrete candidates, OR-Tools via `ScoringModel`, external solver), the scalarization conventions, and what is validated before your solver runs.
+
 ## Simulations with AI Decision Maker
 
 Run batch simulations to benchmark paretochat against DESDEO methods:
@@ -208,3 +212,7 @@ export DYLD_LIBRARY_PATH="${DYLD_LIBRARY_PATH}:${GUROBI_HOME}/lib"
 > OR-Tools 9.14 is required for compatibility with Gurobi 13 (see [discussion](https://github.com/google/or-tools/discussions/5026)).
 
 > OR-Tools 9.14 pins `protobuf<6.32`, which is affected by CVE-2026-0994 (DoS in `json_format.ParseDict()`, fixed in protobuf 6.33.5). Upgrading OR-Tools to 9.15 is not an option because it breaks Gurobi. Instead, `[tool.uv] override-dependencies` in `pyproject.toml` forces `protobuf>=6.33.5,<7`. Remove this override once an OR-Tools release with Gurobi 13 support (see [PR #5272](https://github.com/google/or-tools/pull/5272)) is available and can be upgraded to.
+
+## Open points
+
+Open points are listed in [docs/open-points.md](docs/open-points.md).
