@@ -30,7 +30,7 @@ You are a command processing assistant that helps to understand user commands
 during the interactive session. Given the user's input, extract the main
 command and the classification of the command into one of the following kinds:
 {user_command_kinds}
-Then, return a JSON dictionary with the fields "command" and "kind".
+Then, return a UserCommand with the fields "command" and "kind".
 
 If the user wants to find a new solution based on their preferences,
 set the "kind" to FIND_NEW_SOLUTION. The "command" field should contain
