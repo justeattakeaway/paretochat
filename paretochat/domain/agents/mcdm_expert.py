@@ -11,7 +11,7 @@ import yaml
 from paretochat.domain.agents.command_processor import UserCommand
 from paretochat.domain.problem import DomainInfo, Solution
 from paretochat.domain.sanitization import UNTRUSTED_INPUT_NOTICE, sanitize_user_input
-from paretochat.domain.scoring import ObjectiveScalarization, ScalarizationKind
+from paretochat.domain.scoring import ObjectiveScalarization
 from paretochat.domain.solution_pool import (
     SolutionWithHistory,
 )
@@ -27,6 +27,7 @@ from paretochat.domain.solution_pool import (
 from paretochat.domain.solution_pool import (
     get_solution as _get_solution,
 )
+from paretochat.domain.validation import InvalidScalarizationError, validate_scalarization
 from paretochat.infrastructure.llm.provider_factory import create_llm_model
 
 _system_message = """
@@ -115,15 +116,20 @@ _template = ChatPromptTemplate(
 _logger = logging.getLogger(__name__)
 
 
+def load_domain_info(domain_info_path: str) -> DomainInfo:
+    """Load the domain information from the given YAML file path."""
+    with open(domain_info_path, "r") as f:
+        config = yaml.safe_load(f)
+    return DomainInfo.model_validate(config)
+
+
 def make_get_domain_info_tool(domain_info_path: str):
     """Create a tool that loads domain information from the given YAML file path."""
 
     @tool
     def get_domain_info() -> str:
         """Get the domain information."""
-        with open(domain_info_path, "r") as f:
-            config = yaml.safe_load(f)
-        return DomainInfo.model_validate(config).model_dump_json()
+        return load_domain_info(domain_info_path).model_dump_json()
 
     return get_domain_info
 
@@ -169,6 +175,7 @@ class McdmExpertAgent:
 
     def __init__(self, domain_info_path: str) -> None:
         self.template = _template
+        self.domain_info = load_domain_info(domain_info_path)
 
         self.agent = create_agent(
             name="McdmExpertAgent",
@@ -202,23 +209,12 @@ class McdmExpertAgent:
             }
         )
 
-    def run(
-        self,
-        user_command: UserCommand,
-        found_duplicate_solution: bool = False,
-        num_solution_attempts: int = 0,
-    ) -> ObjectiveScalarization:
-        """Run the agent with the given user input."""
-        user_command = user_command.model_copy(update={"command": sanitize_user_input(user_command.command)})
-        prompt = self.get_prompt(
-            user_command, found_duplicate_solution=found_duplicate_solution, num_solution_attempts=num_solution_attempts
-        )
-        # The end-user input in the prompt has been sanitized via sanitize_user_input above.
-        result = self.agent.invoke(
-            {
-                "messages": prompt.messages,
-            }
-        )
+    def _request_scalarization(self, messages: list) -> ObjectiveScalarization | None:
+        """Ask the agent for a scalarization, retrying once if it returns no structured output.
+
+        The end-user input in the messages has been sanitized via sanitize_user_input by the caller.
+        """
+        result = self.agent.invoke({"messages": messages})
         for m in result["messages"]:
             if m.type != "system":
                 m.pretty_print()
@@ -227,24 +223,15 @@ class McdmExpertAgent:
         if structured_response is not None:
             return structured_response
 
-        # Now retry once and if it still fails, use a fallback scalarization.
         _logger.warning(
-            "McdmExpertAgent missing structured_response on first attempt. result_keys=%s user_command=%s",
-            list(result.keys()),
-            user_command.model_dump_json(),
+            "McdmExpertAgent missing structured_response on first attempt. result_keys=%s", list(result.keys())
         )
-
         retry_message = HumanMessage(
             content=(
                 "Retry once. Return ONLY a valid ObjectiveScalarization as structured output. Do not return prose."
             )
         )
-        # The end-user input in the prompt has been sanitized via sanitize_user_input above.
-        retry_result = self.agent.invoke(
-            {
-                "messages": [*prompt.messages, retry_message],
-            }
-        )
+        retry_result = self.agent.invoke({"messages": [*messages, retry_message]})
         for m in retry_result["messages"]:
             if m.type != "system":
                 m.pretty_print()
@@ -255,10 +242,49 @@ class McdmExpertAgent:
             return retry_structured_response
 
         _logger.error(
-            "McdmExpertAgent missing structured_response after retry; using fallback scalarization. result_keys=%s user_command=%s",
-            list(retry_result.keys()),
-            user_command.model_dump_json(),
+            "McdmExpertAgent missing structured_response after retry. result_keys=%s", list(retry_result.keys())
         )
+        return None
 
-        # Fallback is intentionally simple and always valid.
-        return ObjectiveScalarization(kind=ScalarizationKind.WEIGHTED_SUM, parameters=[], bounds=[])
+    def _find_problems(self, scalarization: ObjectiveScalarization | None) -> list[str]:
+        """Return the problems of the scalarization (a missing one counts as a problem)."""
+        if scalarization is None:
+            return ["No structured ObjectiveScalarization was returned."]
+        return validate_scalarization(scalarization, self.domain_info)
+
+    def run(
+        self,
+        user_command: UserCommand,
+        found_duplicate_solution: bool = False,
+        num_solution_attempts: int = 0,
+    ) -> ObjectiveScalarization:
+        """Run the agent with the given user input and return a validated scalarization.
+
+        The result is checked against the problem and the algorithm's capabilities. If it is invalid, the agent is
+        asked once to repair it.
+
+        Raises:
+            InvalidScalarizationError: If no valid scalarization could be obtained.
+        """
+        user_command = user_command.model_copy(update={"command": sanitize_user_input(user_command.command)})
+        prompt = self.get_prompt(
+            user_command, found_duplicate_solution=found_duplicate_solution, num_solution_attempts=num_solution_attempts
+        )
+        scalarization = self._request_scalarization(prompt.messages)
+        problems = self._find_problems(scalarization)
+        if problems:
+            _logger.warning("McdmExpertAgent returned an invalid scalarization, asking for a repair: %s", problems)
+            previous = scalarization.model_dump_json() if scalarization is not None else "none"
+            repair_message = HumanMessage(
+                content=(
+                    f"Your previous scalarization was invalid: {previous}\n"
+                    "Problems:\n" + "\n".join(f"- {p}" for p in problems) + "\n"
+                    "Return a corrected ObjectiveScalarization that fixes all of these problems."
+                )
+            )
+            scalarization = self._request_scalarization([*prompt.messages, repair_message])
+            problems = self._find_problems(scalarization)
+        if problems:
+            _logger.error("McdmExpertAgent could not produce a valid scalarization: %s", problems)
+            raise InvalidScalarizationError(problems)
+        return scalarization

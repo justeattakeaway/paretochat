@@ -23,6 +23,7 @@ class State(MessagesState):
     last_user_command: UserCommand
     last_objective_scalarization: ObjectiveScalarization
     last_solution: Solution
+    scalarization_error: Optional[str] = None
     last_user_feedback: Optional[UserFeedback] = None
     found_duplicate_solution: bool = False
     num_solution_attempts: int = 0

@@ -32,6 +32,7 @@ from paretochat.domain.solution_pool import (
 )
 from paretochat.domain.state import State
 from paretochat.domain.user import UserFeedback, UserFeedbackSentiment
+from paretochat.domain.validation import InvalidScalarizationError
 
 _logger = logging.getLogger(__name__)
 
@@ -149,6 +150,25 @@ def check_command_kind(state: State) -> str:
     return state["last_user_command"].kind
 
 
+def _invalid_scalarization_message(problems: list[str]) -> str:
+    """Build the reply for a request that could not be translated into a valid scalarization."""
+    details = "\n".join(f"- {p}" for p in problems)
+    return (
+        "I could not turn your request into a valid set of preferences for this problem, so I did not run the "
+        "algorithm. Please try rephrasing it, for example by naming the objectives you care about.\n\n"
+        f"What went wrong:\n{details}"
+    )
+
+
+def check_scalarization_valid(state: State) -> str:
+    """Route after the expert: approve a valid scalarization, otherwise present the last solution or stop."""
+    if not state.get("scalarization_error"):
+        return "approve"
+    if state.get("num_solution_attempts", 0) > 0:
+        return "present"
+    return "fail"
+
+
 def make_mcdm_expert_agent(domain_info_path: str):
     """Create a wrapper function to run the McdmExpertAgent."""
 
@@ -156,12 +176,21 @@ def make_mcdm_expert_agent(domain_info_path: str):
         """Wrapper to run the McdmExpertAgent."""
         agent = McdmExpertAgent(domain_info_path)
         # Errors are logged and transient failures retried: this node is added via _add_logged_node with a RetryPolicy.
-        objective_scalarization = agent.run(
-            state["last_user_command"],
-            state.get("found_duplicate_solution", False),
-            state.get("num_solution_attempts", 0),
-        )
-        return {"last_objective_scalarization": objective_scalarization}
+        num_solution_attempts = state.get("num_solution_attempts", 0)
+        try:
+            objective_scalarization = agent.run(
+                state["last_user_command"],
+                state.get("found_duplicate_solution", False),
+                num_solution_attempts,
+            )
+        except InvalidScalarizationError as e:
+            _logger.warning("McdmExpertAgent could not produce a valid scalarization: %s", e.problems)
+            update: dict = {"scalarization_error": str(e)}
+            # When retrying for another solution the previous solution can still be presented; otherwise tell the user.
+            if num_solution_attempts == 0:
+                update["messages"] = [AIMessage(content=_invalid_scalarization_message(e.problems))]
+            return update
+        return {"last_objective_scalarization": objective_scalarization, "scalarization_error": None}
 
     return mcdm_expert_agent
 
@@ -332,7 +361,11 @@ class ParetoChatGraph(StateGraph[State]):
                 "end": END,
             },
         )
-        self.add_edge("McdmExpertAgent", "ApprovalGate")
+        self.add_conditional_edges(
+            "McdmExpertAgent",
+            check_scalarization_valid,
+            {"approve": "ApprovalGate", "present": "SolutionPresenterAgent", "fail": END},
+        )
         self.add_conditional_edges(
             "ApprovalGate",
             check_run_approved,
