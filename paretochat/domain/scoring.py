@@ -2,14 +2,17 @@
 
 from collections import defaultdict
 from enum import Enum
+import logging
 import math
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from ortools.linear_solver import pywraplp
 from pydantic import BaseModel, Field
 
 from paretochat.domain.problem import AlgorithmInfo, ObjectiveSense, ProblemInfo, ScalarizationKind, Solution
 from paretochat.domain.scaling import ScalingFunction
+
+_logger = logging.getLogger(__name__)
 
 
 class ObjectiveParameterKind(str, Enum):
@@ -199,7 +202,14 @@ class ScoringFunction:
 
 
 class ScoringModel:
-    """A class responsible for updating the mathematical model with the scalarization constraints and objective."""
+    """A class responsible for updating the mathematical model with the scalarization constraints and objective.
+
+    The bounds that the objective variables have when the ScoringModel is created are kept as static restrictions of
+    the problem: scalarization bounds only ever tighten them, and they are restored before each update.
+    """
+
+    # Relative slack on lexicographic cuts, so that floating-point noise cannot make the next level infeasible.
+    LEX_CUT_TOLERANCE = 1e-6
 
     def __init__(
         self,
@@ -212,6 +222,8 @@ class ScoringModel:
         self._algorithm_info = algorithm_info
         self._math_model = math_model
         self._objective_vars = objective_vars
+        self._static_bounds = {name: (var.lb(), var.ub()) for name, var in objective_vars.items()}
+        self._distance_var: Optional[pywraplp.Variable] = None
         self._ref_point_constraints = {}
         self._lex_opt_constraints = []
 
@@ -233,9 +245,9 @@ class ScoringModel:
                 constr.SetBounds(float("-inf"), float("inf"))
             self._lex_opt_constraints = []
 
-        # clear objective variable bounds
-        for obj_var in self._objective_vars.values():
-            obj_var.SetBounds(float("-inf"), float("inf"))
+        # restore the static bounds the objective variables had when this ScoringModel was created
+        for name, obj_var in self._objective_vars.items():
+            obj_var.SetBounds(*self._static_bounds[name])
 
     def _update_objective_bounds(self, objective_scalarization: ObjectiveScalarization):
         """Update the bounds of the objective variables based on the scalarization parameters."""
@@ -280,7 +292,10 @@ class ScoringModel:
         self._reset_model()
         weights = self._get_weights(objective_scalarization)
         reference_point = objective_scalarization.get_params_dict().get("reference_point", {})
-        d = self._math_model.NumVar(float("-inf"), float("inf"), "paretochat_var_distance")
+        # Create the distance variable once and reuse it, instead of adding a new variable on every update.
+        if self._distance_var is None:
+            self._distance_var = self._math_model.NumVar(float("-inf"), float("inf"), "paretochat_var_distance")
+        d = self._distance_var
         for obj in self._problem_info.objectives:
             w = weights[obj.name]
             r = reference_point.get(obj.name, 0.0)
@@ -333,15 +348,15 @@ class ScoringModel:
             constr_expr = self._math_model.Sum(
                 weights[obj_name] * self._objective_vars[obj_name] for obj_name in previous_level_objectives
             )
-            lex_constr = self._math_model.Add(float("-inf") <= constr_expr <= float("inf"), constr_name)
             obj_val = sum(
                 weights[obj_name] * previous_solution.objective_values[obj_name]
                 for obj_name in previous_level_objectives
             )
+            slack = self.LEX_CUT_TOLERANCE * max(1.0, abs(obj_val))
             if self._algorithm_info.optimization_direction == ObjectiveSense.MAXIMIZE:
-                lex_constr = self._math_model.Add(constr_expr >= obj_val, constr_name)
+                lex_constr = self._math_model.Add(constr_expr >= obj_val - slack, constr_name)
             else:
-                lex_constr = self._math_model.Add(constr_expr <= obj_val, constr_name)
+                lex_constr = self._math_model.Add(constr_expr <= obj_val + slack, constr_name)
             self._lex_opt_constraints.append(lex_constr)
 
         self._update_objective_bounds(objective_scalarization)
@@ -373,3 +388,78 @@ class ScoringModel:
             raise ValueError(f"Unsupported scalarization kind: {objective_scalarization.kind}")
 
         return self._math_model
+
+    def _solve_once(self) -> Optional[Solution]:
+        """Solve the model in its current state and read the objective values from the objective variables."""
+        status = self._math_model.Solve()
+        if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+            _logger.warning("No solution found: solver status %s", status)
+            return None
+        return Solution(
+            objective_values={name: var.solution_value() for name, var in self._objective_vars.items()},
+        )
+
+    def solve(self, objective_scalarization: ObjectiveScalarization) -> Optional[Solution]:
+        """Apply the scalarization to the model, solve it and return the solution.
+
+        This is the one call an OR-Tools based Algorithm needs in its run(): it handles all scalarization kinds,
+        including the level-by-level solving of lexicographic scalarizations.
+
+        The objective values are read from the objective variables, so they carry the solver's numerical tolerance.
+        If you need exact values (e.g. integer sums), recompute them from your decision variables and use
+        update_model() or solve_lexicographic() with your own solve function instead.
+
+        Returns:
+            The solution, or None if the model is infeasible or the solver found no solution.
+        """
+        if objective_scalarization.kind == ScalarizationKind.LEXICOGRAPHIC:
+            return self.solve_lexicographic(objective_scalarization)
+        self.update_model(objective_scalarization)
+        return self._solve_once()
+
+    def solve_lexicographic(
+        self,
+        objective_scalarization: ObjectiveScalarization,
+        solve: Optional[Callable[[], Optional[Solution]]] = None,
+    ) -> Optional[Solution]:
+        """Solve a lexicographic scalarization level by level.
+
+        Priority levels are processed from the most important (lowest number) to the least important. Objectives
+        without a priority form the last level. After each level the achieved value is fixed as a cut for the
+        following levels.
+
+        Args:
+            objective_scalarization: A LEXICOGRAPHIC scalarization with at least one PRIORITY parameter.
+            solve: Solves the current state of the model and returns the solution, or None if it is infeasible.
+                Defaults to solving the model and reading the objective variables.
+
+        Returns:
+            The solution of the last level, or None if any level was infeasible.
+        """
+        solve = solve if solve is not None else self._solve_once
+        priorities = dict(objective_scalarization.get_params_dict().get("priorities", {}))
+        if not priorities:
+            raise ValueError(
+                "Lexicographic scalarization requires 'priorities' parameter mapping objective names to their priority levels."
+            )
+        unspecified = [obj.name for obj in self._problem_info.objectives if obj.name not in priorities]
+        if unspecified:
+            lowest = max(priorities.values()) + 1
+            for name in unspecified:
+                priorities[name] = lowest
+
+        previous_solution: Optional[Solution] = None
+        previous_objectives: Optional[List[str]] = None
+        for level in sorted(set(priorities.values())):
+            current_objectives = [name for name, priority in priorities.items() if priority == level]
+            self.update_model(
+                objective_scalarization,
+                current_level_objectives=current_objectives,
+                previous_level_objectives=previous_objectives,
+                previous_solution=previous_solution,
+            )
+            previous_solution = solve()
+            if previous_solution is None:
+                return None
+            previous_objectives = current_objectives
+        return previous_solution

@@ -28,8 +28,6 @@ class KnapsackInstance(BaseModel):
 class KnapsackSolver(Algorithm):
     """A class representing the knapsack problem solver."""
 
-    _BINARY_SOLUTION_THRESHOLD = 0.5
-
     def __init__(self):
         """Initialize the knapsack problem solver."""
         super().__init__()
@@ -105,74 +103,6 @@ class KnapsackSolver(Algorithm):
 
         return KnapsackInstance(num_objectives=num_objectives, num_items=num_items, capacity=capacity, items=items)
 
-    def _solve(self):
-        """Solve the optimization problem and return the solution."""
-        # self._print_model()  # Print the model for debugging
-        # self._solver.EnableOutput()  # Enable solver output for debugging
-        status = self._solver.Solve()
-
-        if status in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
-            # Extract Solution
-            chosen_indices = [
-                i
-                for i in range(len(self._instance.items))
-                if self._x[i].solution_value() > KnapsackSolver._BINARY_SOLUTION_THRESHOLD
-            ]
-
-            # Calculate final objective values (raw sums per objective)
-            final_obj_values = {}
-            for idx, obj_def in enumerate(self._problem_info.objectives):
-                name = obj_def.name
-                # Sum the values of chosen items for this specific objective column
-                total = sum(self._instance.items[i][1][idx] for i in chosen_indices)
-                final_obj_values[name] = float(total)
-
-            return Solution(objective_values=final_obj_values)
-        else:
-            print(f"No feasible solution found: Solver status: {status}")
-            return None
-
-    def _lexicographic_solve(self, objective_scalarization: ObjectiveScalarization):
-        """Solve the optimization problem using lexicographic scalarization."""
-        obj_to_priority = objective_scalarization.get_params_dict().get("priorities", {})
-        if not obj_to_priority:
-            raise ValueError(
-                "Lexicographic scalarization requires 'priorities' parameter mapping objective names to their priority levels."
-            )
-
-        priorities = set(obj_to_priority.values())
-        unspecified_objs = [obj.name for obj in self._problem_info.objectives if obj.name not in obj_to_priority]
-        if unspecified_objs:
-            priorities.add(
-                max(priorities) + 1 if priorities else 0
-            )  # Assign a new priority level for unspecified objectives
-        for obj_name in unspecified_objs:
-            print(
-                f"Warning: Objective '{obj_name}' does not have a specified priority in the lexicographic scalarization. It will be assigned the lowest priority."
-            )
-            obj_to_priority[obj_name] = max(priorities)
-
-        previous_solution = None
-        previous_objectives = None
-        for priority in priorities:
-            # Update the model for the current priority objectives
-            current_objectives = [
-                obj_name for obj_name, obj_priority in obj_to_priority.items() if obj_priority == priority
-            ]
-            self._scoring_model.update_model(
-                objective_scalarization,
-                current_level_objectives=current_objectives,
-                previous_level_objectives=previous_objectives,
-                previous_solution=previous_solution,
-            )
-            solution = self._solve()
-            if solution is None:
-                return None  # No feasible solution found at this level
-            previous_solution = solution  # Update previous solution for the next iteration
-            previous_objectives = current_objectives  # Update previous objectives for the next iteration
-
-        return previous_solution  # Return the final solution after all iterations
-
     @property
     def algorithm_info(self) -> AlgorithmInfo:
         """Return the algorithm info."""
@@ -191,12 +121,7 @@ class KnapsackSolver(Algorithm):
     def run(self, objective_scalarization: ObjectiveScalarization) -> Solution | None:
         """Run the algorithm with the given objective scalarization."""
 
-        if objective_scalarization.is_lexicographic():
-            solution = self._lexicographic_solve(objective_scalarization)
-        else:
-            self._scoring_model.update_model(objective_scalarization)
-            solution = self._solve()
-        return solution
+        return self._scoring_model.solve(objective_scalarization)
 
 
 def main(
